@@ -1654,6 +1654,30 @@ json server_task_result_slot_erase::to_json() {
 }
 
 //
+// server_task_result_slot_checkpoint
+//
+json server_task_result_slot_checkpoint::to_json() {
+    return json {
+        { "id_slot",       id_slot },
+        { "checkpoint_id", checkpoint_id },
+        { "n_tokens",      n_tokens },
+    };
+}
+
+//
+// server_task_result_slot_rewind
+//
+json server_task_result_slot_rewind::to_json() {
+    return json {
+        { "id_slot",          id_slot },
+        { "checkpoint_id",    checkpoint_id },
+        { "n_tokens_before",  n_tokens_before },
+        { "n_tokens_after",   n_tokens_after },
+        { "n_tokens_removed", n_tokens_removed },
+    };
+}
+
+//
 // server_task_result_get_lora
 //
 

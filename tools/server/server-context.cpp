@@ -24,6 +24,7 @@
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <optional>
 #include <utility>
 #include <fstream>
 
@@ -37,6 +38,16 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// FNV-1a 64-bit hash of the first n token ids, used to fingerprint a checkpoint prefix
+static uint64_t server_tokens_hash_prefix(const llama_tokens & tokens, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t) tokens[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (params.embedding ||
@@ -107,6 +118,14 @@ enum slot_state {
 };
 
 struct server_slot; // forward declaration
+
+// in-memory checkpoint of the slot state, created and consumed by the checkpoint/rewind slot actions
+struct server_slot_checkpoint {
+    uint64_t id;
+    uint64_t epoch;    // slot epoch at creation time
+    size_t   n_tokens; // position of the end of the persistent prefix
+    uint64_t prefix_hash;
+};
 
 struct server_batch {
     llama_batch batch;
@@ -296,6 +315,24 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // in-memory checkpoint, see the checkpoint/rewind slot actions
+    std::optional<server_slot_checkpoint> checkpoint;
+
+    // incremented whenever the prompt prefix is modified in a way that invalidates a checkpoint
+    uint64_t epoch = 0;
+
+    void invalidate_checkpoint(const char * reason) {
+        if (!checkpoint) {
+            return;
+        }
+
+        SLT_INF(*this, "slot checkpoint invalidated: id_slot=%d checkpoint_id=%" PRIu64 " reason=%s\n",
+                id, checkpoint->id, reason);
+
+        checkpoint.reset();
+        epoch++;
+    }
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -337,6 +374,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        invalidate_checkpoint("context_cleared");
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -730,6 +768,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.invalidate_checkpoint("context_replaced");
         other.init_sampler();
     }
 };
@@ -911,6 +950,9 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    // monotonically increasing id for the checkpoint slot action
+    uint64_t next_checkpoint_id = 1;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1702,6 +1744,7 @@ private:
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
                     SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
                     slot.prompt.clear();
+                    slot.invalidate_checkpoint("lora_change");
                 } else {
                     SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
                 }
@@ -2611,6 +2654,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->invalidate_checkpoint("restore");
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -2654,6 +2698,144 @@ private:
                     res->id       = task.id;
                     res->id_slot  = id_slot;
                     res->n_erased = n_erased;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_CHECKPOINT:
+                {
+                    const int id_slot = task.slot_action.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        send_error(task, "Slot is busy", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+                    if (slot->checkpoint) {
+                        send_error(task, "Checkpoint already exists on this slot", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+                    if (slot->can_speculate()) {
+                        send_error(task, "Checkpoint is not supported for slots with speculative decoding", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (slot->prompt.tokens.has_mtmd) {
+                        send_error(task, "Checkpoint is currently supported for text-only slots", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || n_swa > 0) {
+                        send_error(task, "Checkpoint is not supported by this model", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (slot->prompt.tokens.empty()) {
+                        send_error(task, "Cannot checkpoint an empty slot", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const size_t n_tokens = slot->prompt.n_tokens();
+
+                    slot->checkpoint = server_slot_checkpoint {
+                        /* .id          = */ next_checkpoint_id++,
+                        /* .epoch       = */ slot->epoch,
+                        /* .n_tokens    = */ n_tokens,
+                        /* .prefix_hash = */ server_tokens_hash_prefix(slot->prompt.tokens.get_tokens(), n_tokens),
+                    };
+
+                    SLT_INF(*slot, "slot checkpoint: id_slot=%d checkpoint_id=%" PRIu64 " n_tokens=%zu\n",
+                            id_slot, slot->checkpoint->id, n_tokens);
+
+                    auto res = std::make_unique<server_task_result_slot_checkpoint>();
+                    res->id            = task.id;
+                    res->id_slot       = id_slot;
+                    res->checkpoint_id = slot->checkpoint->id;
+                    res->n_tokens      = n_tokens;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_REWIND:
+                {
+                    const int id_slot = task.slot_action.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        send_error(task, "Slot is busy", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+
+                    const int64_t checkpoint_id = task.slot_action.checkpoint_id;
+
+                    if (!slot->checkpoint || slot->checkpoint->id != (uint64_t) checkpoint_id) {
+                        // 404 response bodies are replaced by the HTTP layer, use 409 to keep the error message
+                        send_error(task,
+                                string_format("No active checkpoint with id %" PRId64 " on slot %d", checkpoint_id, id_slot),
+                                ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+                    if (slot->can_speculate()) {
+                        send_error(task, "Rewind is not supported for slots with speculative decoding", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (slot->prompt.tokens.has_mtmd) {
+                        send_error(task, "Rewind is currently supported for text-only slots", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART || n_swa > 0) {
+                        send_error(task, "Rewind is not supported by this model", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
+                    const auto & ckpt = *slot->checkpoint;
+
+                    if (slot->epoch != ckpt.epoch ||
+                            slot->prompt.n_tokens() < ckpt.n_tokens ||
+                            server_tokens_hash_prefix(slot->prompt.tokens.get_tokens(), ckpt.n_tokens) != ckpt.prefix_hash) {
+                        send_error(task, "Checkpoint prefix no longer matches the current slot state", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+
+                    const size_t n_before = slot->prompt.n_tokens();
+                    const size_t n_after  = ckpt.n_tokens;
+
+                    // remove the speculative branch from the KV cache, the prefix stays cached
+                    slot->mem.seq_rm(slot->id, (llama_pos) n_after, -1);
+                    slot->prompt.tokens.keep_first(n_after);
+
+                    // drop all transient generation state of the speculative branch
+                    slot->spec_is_replay = false;
+                    slot->last_nl_pos    = 0;
+                    slot->generated_text.clear();
+                    slot->debug_generated_text.clear();
+                    slot->has_new_line = false;
+                    slot->truncated    = false;
+                    slot->stop         = STOP_TYPE_NONE;
+                    slot->stopping_word.clear();
+                    slot->n_sent_text = 0;
+                    slot->generated_tokens.clear();
+                    slot->generated_token_probs.clear();
+                    slot->json_schema = json();
+                    slot->n_accepted_per_pos.clear();
+                    slot->sampled = LLAMA_TOKEN_NULL;
+                    slot->inp_embd.clear();
+
+                    // drop the sampler so that no penalties from the speculative branch leak into the next request
+                    llama_set_sampler(ctx_tgt, slot->id, nullptr);
+                    slot->smpl.reset();
+
+                    slot->checkpoint.reset();
+
+                    SLT_INF(*slot, "slot rewind: id_slot=%d checkpoint_id=%" PRIu64 " n_before=%zu n_after=%zu removed=%zu\n",
+                            id_slot, ckpt.id, n_before, n_after, n_before - n_after);
+
+                    auto res = std::make_unique<server_task_result_slot_rewind>();
+                    res->id               = task.id;
+                    res->id_slot          = id_slot;
+                    res->checkpoint_id    = (int64_t) ckpt.id;
+                    res->n_tokens_before  = n_before;
+                    res->n_tokens_after   = n_after;
+                    res->n_tokens_removed = n_before - n_after;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -2941,6 +3123,11 @@ private:
                 }
 
                 slot.truncated = true;
+
+                // a context shift that removed part of the persistent prefix invalidates the checkpoint
+                if (slot.checkpoint && (size_t) n_keep < slot.checkpoint->n_tokens) {
+                    slot.invalidate_checkpoint("context_shift");
+                }
             }
         });
 
@@ -4743,10 +4930,6 @@ void server_routes::init_routes() {
 
     this->post_slots = [this](const server_http_req & req) {
         auto res = create_response();
-        if (params.slot_save_path.empty()) {
-            res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
-            return res;
-        }
 
         std::string id_slot_str = req.get_param("id_slot");
 
@@ -4759,6 +4942,17 @@ void server_routes::init_routes() {
         }
 
         std::string action = req.get_param("action");
+
+        if (action == "checkpoint") {
+            return handle_slots_checkpoint(req, id_slot);
+        }
+        if (action == "rewind") {
+            return handle_slots_rewind(req, id_slot);
+        }
+        if (params.slot_save_path.empty()) {
+            res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
 
         if (action == "save") {
             return handle_slots_save(req, id_slot);
@@ -5356,6 +5550,70 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
     }
 
     GGML_ASSERT(dynamic_cast<server_task_result_slot_erase*>(result.get()) != nullptr);
+    res->ok(result->to_json());
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_slots_checkpoint(const server_http_req & req, int id_slot) {
+    auto res = create_response();
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_SLOT_CHECKPOINT);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot = id_slot;
+        rd.post_task(std::move(task));
+    }
+
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        // connection was closed
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+
+    GGML_ASSERT(dynamic_cast<server_task_result_slot_checkpoint*>(result.get()) != nullptr);
+    res->ok(result->to_json());
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_slots_rewind(const server_http_req & req, int id_slot) {
+    auto res = create_response();
+    const json request_data = json::parse(req.body);
+
+    if (!request_data.contains("checkpoint_id") || !request_data.at("checkpoint_id").is_number_integer()) {
+        res->error(format_error_response("checkpoint_id must be provided", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    const int64_t checkpoint_id = request_data.at("checkpoint_id");
+
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_SLOT_REWIND);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot       = id_slot;
+        task.slot_action.checkpoint_id = checkpoint_id;
+        rd.post_task(std::move(task));
+    }
+
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        // connection was closed
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+
+    GGML_ASSERT(dynamic_cast<server_task_result_slot_rewind*>(result.get()) != nullptr);
     res->ok(result->to_json());
     return res;
 }

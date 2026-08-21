@@ -1198,6 +1198,44 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 }
 ```
 
+### POST `/slots/{id_slot}?action=checkpoint`: Create an in-memory checkpoint of the specified slot.
+
+Marks the current end of the slot prompt as a checkpoint. The slot can then be used for one or more append-only inference requests, and later be rolled back to the checkpoint state with `action=rewind`. Creating a checkpoint is a cheap in-memory operation - it does not copy or serialize the KV cache.
+
+The checkpoint is invalidated if the slot state before the checkpoint position is modified in a non-append-only way (e.g. erase, restore, context shift, lora change). Only one checkpoint per slot is supported, and the slot must be idle. This action is currently supported for text-only prompts on models that support partial sequence removal, without speculative decoding.
+
+**Response format**
+
+```json
+{
+    "id_slot": 0,
+    "checkpoint_id": 17,
+    "n_tokens": 34721
+}
+```
+
+### POST `/slots/{id_slot}?action=rewind`: Roll back the specified slot to a checkpoint.
+
+*Options:*
+
+`checkpoint_id`: The id of the checkpoint to roll back to, as returned by `action=checkpoint`.
+
+Removes all tokens and KV cache entries after the checkpoint position, restoring the slot to the state it had when the checkpoint was created. The prefix up to the checkpoint position stays in the KV cache, so the next request reuses it without a full prefill. The checkpoint is consumed by a successful rewind.
+
+If the slot state no longer matches the checkpoint prefix, or the checkpoint does not exist, the request fails with `409 Conflict`.
+
+**Response format**
+
+```json
+{
+    "id_slot": 0,
+    "checkpoint_id": 17,
+    "n_tokens_before": 49218,
+    "n_tokens_after": 34721,
+    "n_tokens_removed": 14497
+}
+```
+
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 
 This endpoint returns the loaded LoRA adapters. You can add adapters using `--lora` when starting the server, for example: `--lora my_adapter_1.gguf --lora my_adapter_2.gguf ...`
