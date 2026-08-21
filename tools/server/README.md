@@ -1222,7 +1222,7 @@ The checkpoint is invalidated if the slot state before the checkpoint position i
 
 Removes all tokens and KV cache entries after the checkpoint position, restoring the slot to the state it had when the checkpoint was created. The prefix up to the checkpoint position stays in the KV cache, so the next request reuses it without a full prefill. The checkpoint is consumed by a successful rewind.
 
-If the slot state no longer matches the checkpoint prefix, or the checkpoint does not exist, the request fails with `409 Conflict`.
+If the slot state no longer matches the checkpoint prefix, or the checkpoint does not exist, the request fails with `409 Conflict`. A rewind that fails because of a stale checkpoint also removes that checkpoint, so a new checkpoint can be created afterwards.
 
 **Response format**
 

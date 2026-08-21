@@ -2787,14 +2787,21 @@ private:
                         break;
                     }
 
-                    const auto & ckpt = *slot->checkpoint;
-
-                    if (slot->epoch != ckpt.epoch ||
-                            slot->prompt.n_tokens() < ckpt.n_tokens ||
-                            server_tokens_hash_prefix(slot->prompt.tokens.get_tokens(), ckpt.n_tokens) != ckpt.prefix_hash) {
+                    if (slot->epoch != slot->checkpoint->epoch) {
+                        slot->invalidate_checkpoint("epoch_mismatch");
                         send_error(task, "Checkpoint prefix no longer matches the current slot state", ERROR_TYPE_CONFLICT);
                         break;
                     }
+
+                    const size_t n_tokens = slot->prompt.n_tokens();
+                    if (n_tokens < slot->checkpoint->n_tokens ||
+                            server_tokens_hash_prefix(slot->prompt.tokens.get_tokens(), slot->checkpoint->n_tokens) != slot->checkpoint->prefix_hash) {
+                        slot->invalidate_checkpoint("prefix_mismatch");
+                        send_error(task, "Checkpoint prefix no longer matches the current slot state", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
+
+                    const auto & ckpt = *slot->checkpoint;
 
                     const size_t n_before = slot->prompt.n_tokens();
                     const size_t n_after  = ckpt.n_tokens;
@@ -5590,7 +5597,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_rewind(const s
         return res;
     }
 
-    const int64_t checkpoint_id = request_data.at("checkpoint_id");
+    const int64_t checkpoint_id = request_data.at("checkpoint_id").get<int64_t>();
 
     auto & rd = res->rd;
     {

@@ -217,6 +217,48 @@ def test_stale_checkpoint_conflict():
     assert res.status_code == 409
     assert match_regex("no longer matches", res.body["error"]["message"])
 
+    # the stale checkpoint is removed, so a new checkpoint can be created
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+
+
+def test_truncated_prefix_invalidates_checkpoint():
+    global server
+    server.start()
+
+    prompt = "Once upon a time, there was a little girl named Lily who lived in a small village near a dark forest."
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_id = res.body["checkpoint_id"]
+
+    # shrink the slot below the checkpoint position
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 2,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_id,
+    })
+    assert res.status_code == 409
+    assert match_regex("no longer matches", res.body["error"]["message"])
+
+    # the stale checkpoint is removed, so a new checkpoint can be created
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+
 
 def test_erase_invalidates_checkpoint():
     global server

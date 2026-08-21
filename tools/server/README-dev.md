@@ -178,7 +178,7 @@ The `/slots/{id_slot}` endpoint supports two in-memory actions on idle slots: `a
 
 A checkpoint (`server_slot_checkpoint` in `server-context.cpp`) records only the prefix length, the slot epoch and an FNV-1a fingerprint of the prefix tokens - the KV cache is never copied or serialized. After a checkpoint is created, the slot can be used for append-only inference requests. `action=rewind` removes everything after the checkpoint position through `common_memory::seq_rm`, truncates the prompt tokens with `server_tokens::keep_first` and drops the transient generation and sampler state. The prefix stays in the KV cache, so the next request reuses it without a full prefill.
 
-Rewind verifies the prefix fingerprint and refuses to run if the slot state no longer matches. Erase, restore, lora changes, context shifts that truncate the prefix and child-slot state copies invalidate the checkpoint. Speculative decoding, multimodal prompts and models without partial sequence removal (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) are rejected for now.
+Rewind verifies the prefix fingerprint and refuses to run if the slot state no longer matches; a stale checkpoint is invalidated and removed, so it does not block a later checkpoint. Erase, restore, lora changes, context shifts that truncate the prefix and child-slot state copies invalidate the checkpoint. Speculative decoding, multimodal prompts and models without partial sequence removal (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) are rejected for now.
 
 Unlike the `common_prompt_checkpoint` list used for context shifting and SWA/recurrent models, a slot checkpoint is lightweight state owned by `server_slot` and is not tied to prompt processing.
 
