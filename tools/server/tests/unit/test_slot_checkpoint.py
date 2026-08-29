@@ -3,6 +3,9 @@ from utils import *
 
 server = ServerPreset.tinyllama2()
 
+LORA_FILE_URL = "https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf"
+
+
 @pytest.fixture(autouse=True)
 def create_server():
     global server
@@ -32,6 +35,7 @@ def test_checkpoint_rewind_basic():
     checkpoint_id = res.body["checkpoint_id"]
     n_checkpoint = res.body["n_tokens"]
     assert n_checkpoint > 0
+    assert res.body["depth"] == 1
 
     # append-only continuation of the checkpoint prefix
     res = server.make_request("POST", "/completion", data={
@@ -51,6 +55,8 @@ def test_checkpoint_rewind_basic():
     assert res.body["checkpoint_id"] == checkpoint_id
     assert res.body["n_tokens_after"] == n_checkpoint
     assert res.body["n_tokens_removed"] == res.body["n_tokens_before"] - res.body["n_tokens_after"]
+    assert res.body["checkpoints_discarded"] == 1
+    assert res.body["depth"] == 0
 
     # the checkpoint is consumed by the rewind
     res = server.make_request("POST", "/slots/0?action=rewind", data={
@@ -69,6 +75,216 @@ def test_checkpoint_rewind_basic():
     assert res.status_code == 200
     assert res.body["timings"]["cache_n"] == n_checkpoint
     assert res.body["timings"]["prompt_n"] < n_checkpoint
+
+
+def test_nested_checkpoint_rewind_inner_preserves_outer():
+    global server
+    server.start()
+
+    prompt = "Once upon a time, a little fox lived near a quiet forest."
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    outer_prompt = prompt + res.body["content"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_outer = res.body["checkpoint_id"]
+    n_outer = res.body["n_tokens"]
+    assert res.body["depth"] == 1
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": outer_prompt + " It followed a narrow path.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    inner_prompt = outer_prompt + " It followed a narrow path." + res.body["content"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_inner = res.body["checkpoint_id"]
+    n_inner = res.body["n_tokens"]
+    assert n_inner > n_outer
+    assert res.body["depth"] == 2
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": inner_prompt + " A storm began.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_inner,
+    })
+    assert res.status_code == 200
+    assert res.body["n_tokens_after"] == n_inner
+    assert res.body["checkpoints_discarded"] == 1
+    assert res.body["depth"] == 1
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_outer,
+    })
+    assert res.status_code == 200
+    assert res.body["n_tokens_after"] == n_outer
+    assert res.body["checkpoints_discarded"] == 1
+    assert res.body["depth"] == 0
+
+
+def test_rewind_outer_discards_inner_checkpoints():
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "A small village stood beside the river.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+
+    checkpoint_ids = []
+    for _ in range(3):
+        res = server.make_request("POST", "/slots/0?action=checkpoint")
+        assert res.status_code == 200
+        checkpoint_ids.append(res.body["checkpoint_id"])
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_ids[0],
+    })
+    assert res.status_code == 200
+    assert res.body["checkpoints_discarded"] == 3
+    assert res.body["depth"] == 0
+
+    for checkpoint_id in checkpoint_ids:
+        res = server.make_request("POST", "/slots/0?action=rewind", data={
+            "checkpoint_id": checkpoint_id,
+        })
+        assert res.status_code == 409
+        assert match_regex("No active checkpoint", res.body["error"]["message"])
+
+
+def test_checkpoint_release_requires_top_of_stack():
+    global server
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "A traveler reached the old bridge at sunset.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_outer = res.body["checkpoint_id"]
+    n_tokens = res.body["n_tokens"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_inner = res.body["checkpoint_id"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint-release", data={
+        "checkpoint_id": checkpoint_outer,
+    })
+    assert res.status_code == 409
+    assert match_regex("newest", res.body["error"]["message"])
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint-release", data={
+        "checkpoint_id": checkpoint_inner,
+    })
+    assert res.status_code == 200
+    assert res.body["depth"] == 1
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint-release", data={
+        "checkpoint_id": checkpoint_outer,
+    })
+    assert res.status_code == 200
+    assert res.body["depth"] == 0
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    assert res.body["n_tokens"] == n_tokens
+
+
+def test_nested_checkpoint_prefix_reuse():
+    global server
+    server.start()
+
+    prompt = "Once upon a time, a young baker lived in a mountain town."
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    outer_prompt = prompt + res.body["content"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_outer = res.body["checkpoint_id"]
+    n_outer = res.body["n_tokens"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": outer_prompt + " She opened the shop before dawn.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    inner_prompt = outer_prompt + " She opened the shop before dawn." + res.body["content"]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_inner = res.body["checkpoint_id"]
+    n_inner = res.body["n_tokens"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": inner_prompt + " A stranger asked for bread.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_inner,
+    })
+    assert res.status_code == 200
+    assert res.body["depth"] == 1
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": inner_prompt + " Instead, her neighbor arrived.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == n_inner
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_outer,
+    })
+    assert res.status_code == 200
+    assert res.body["depth"] == 0
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": outer_prompt + " She stayed home that morning.",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 8,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == n_outer
 
 
 def test_no_full_prefill_after_rewind():
@@ -200,7 +416,11 @@ def test_stale_checkpoint_conflict():
 
     res = server.make_request("POST", "/slots/0?action=checkpoint")
     assert res.status_code == 200
-    checkpoint_id = res.body["checkpoint_id"]
+    checkpoint_ids = [res.body["checkpoint_id"]]
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    checkpoint_ids.append(res.body["checkpoint_id"])
 
     # modify the slot prefix in a non-append-only way
     res = server.make_request("POST", "/completion", data={
@@ -212,10 +432,16 @@ def test_stale_checkpoint_conflict():
     assert res.status_code == 200
 
     res = server.make_request("POST", "/slots/0?action=rewind", data={
-        "checkpoint_id": checkpoint_id,
+        "checkpoint_id": checkpoint_ids[0],
     })
     assert res.status_code == 409
     assert match_regex("no longer matches", res.body["error"]["message"])
+
+    res = server.make_request("POST", "/slots/0?action=rewind", data={
+        "checkpoint_id": checkpoint_ids[1],
+    })
+    assert res.status_code == 409
+    assert match_regex("No active checkpoint", res.body["error"]["message"])
 
     # the stale checkpoint is removed, so a new checkpoint can be created
     res = server.make_request("POST", "/slots/0?action=checkpoint")
@@ -258,6 +484,74 @@ def test_truncated_prefix_invalidates_checkpoint():
     # the stale checkpoint is removed, so a new checkpoint can be created
     res = server.make_request("POST", "/slots/0?action=checkpoint")
     assert res.status_code == 200
+
+
+@pytest.mark.parametrize("action", ["erase", "restore", "lora", "context_shift"])
+def test_global_invalidation_clears_stack(action: str):
+    global server
+    if action == "lora":
+        server = ServerPreset.stories15m_moe()
+        server.lora_files = [download_file(LORA_FILE_URL)]
+        server.slot_save_path = "./tmp"
+        server.temperature = 0.0
+    if action == "context_shift":
+        server.enable_ctx_shift = True
+    server.start()
+
+    prompt = "A curious child found a brass key beside the garden gate."
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    prompt_with_generation = prompt + res.body["content"]
+
+    if action == "restore":
+        res = server.make_request("POST", "/slots/0?action=save", data={
+            "filename": "checkpoint-invalidation.bin",
+        })
+        assert res.status_code == 200
+
+    checkpoint_ids = []
+    for _ in range(2):
+        res = server.make_request("POST", "/slots/0?action=checkpoint")
+        assert res.status_code == 200
+        checkpoint_ids.append(res.body["checkpoint_id"])
+
+    if action == "erase":
+        res = server.make_request("POST", "/slots/0?action=erase")
+    elif action == "restore":
+        res = server.make_request("POST", "/slots/0?action=restore", data={
+            "filename": "checkpoint-invalidation.bin",
+        })
+    elif action == "lora":
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt_with_generation,
+            "id_slot": 0,
+            "cache_prompt": True,
+            "n_predict": 4,
+            "lora": [{"id": 0, "scale": 0.0}],
+        })
+    else:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt_with_generation,
+            "id_slot": 0,
+            "cache_prompt": True,
+            "n_predict": 384,
+            "grammar": "root ::= [a-z]+",
+        })
+    assert res.status_code == 200
+    if action == "context_shift":
+        assert res.body["truncated"] is True
+
+    for checkpoint_id in checkpoint_ids:
+        res = server.make_request("POST", "/slots/0?action=rewind", data={
+            "checkpoint_id": checkpoint_id,
+        })
+        assert res.status_code == 409
+        assert match_regex("No active checkpoint", res.body["error"]["message"])
 
 
 def test_erase_invalidates_checkpoint():
@@ -339,8 +633,9 @@ def test_wrong_slot():
     assert match_regex("No active checkpoint", res.body["error"]["message"])
 
 
-def test_checkpoint_already_exists():
+def test_checkpoint_max_depth():
     global server
+    server.slot_checkpoint_max_depth = 2
     server.start()
 
     prompt = "Once upon a time, there was a little girl named Lily who lived in a small village near a dark forest."
@@ -355,10 +650,15 @@ def test_checkpoint_already_exists():
 
     res = server.make_request("POST", "/slots/0?action=checkpoint")
     assert res.status_code == 200
+    assert res.body["depth"] == 1
+
+    res = server.make_request("POST", "/slots/0?action=checkpoint")
+    assert res.status_code == 200
+    assert res.body["depth"] == 2
 
     res = server.make_request("POST", "/slots/0?action=checkpoint")
     assert res.status_code == 409
-    assert match_regex("already exists", res.body["error"]["message"])
+    assert match_regex("maximum depth", res.body["error"]["message"])
 
 
 def test_busy_slot():

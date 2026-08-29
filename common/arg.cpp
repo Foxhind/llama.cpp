@@ -3634,6 +3634,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--slot-checkpoint-max-depth"}, "N",
+        string_format("maximum number of active slot checkpoints per slot (default: %d)", params.slot_checkpoint_max_depth),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("slot checkpoint max depth must be at least 1");
+            }
+            params.slot_checkpoint_max_depth = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_CHECKPOINT_MAX_DEPTH"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {

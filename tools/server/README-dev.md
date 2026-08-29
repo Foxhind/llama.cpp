@@ -172,13 +172,13 @@ graph TD
 
 The diagram shows the buffer touch points. The live wire (chunks streamed to the original client during a normal generation) is the producer's default output, described under "Producer side" above.
 
-### Slot checkpoint and rewind
+### Slot checkpoint, rewind and release
 
-The `/slots/{id_slot}` endpoint supports two in-memory actions on idle slots: `action=checkpoint` and `action=rewind`.
+The `/slots/{id_slot}` endpoint supports three in-memory actions: `action=checkpoint`, `action=rewind` and `action=checkpoint-release`.
 
-A checkpoint (`server_slot_checkpoint` in `server-context.cpp`) records only the prefix length, the slot epoch and an FNV-1a fingerprint of the prefix tokens - the KV cache is never copied or serialized. After a checkpoint is created, the slot can be used for append-only inference requests. `action=rewind` removes everything after the checkpoint position through `common_memory::seq_rm`, truncates the prompt tokens with `server_tokens::keep_first` and drops the transient generation and sampler state. The prefix stays in the KV cache, so the next request reuses it without a full prefill.
+A checkpoint (`server_slot_checkpoint` in `server-context.cpp`) records only the prefix length, the slot epoch and an FNV-1a fingerprint of the prefix tokens - the KV cache is never copied or serialized. Each slot keeps a creation-ordered stack, limited by `--slot-checkpoint-max-depth`. After a checkpoint is created, the slot can be used for append-only inference requests and more checkpoints can be added. `action=rewind` can select any active checkpoint. It removes everything after the checkpoint position through `common_memory::seq_rm`, truncates the prompt tokens with `server_tokens::keep_first` and drops the transient generation and sampler state. The selected checkpoint and all newer checkpoints are removed, while older checkpoints remain active. The prefix stays in the KV cache, so the next request reuses it without a full prefill. `action=checkpoint-release` removes only the newest checkpoint metadata and does not change the model context.
 
-Rewind verifies the prefix fingerprint and refuses to run if the slot state no longer matches; a stale checkpoint is invalidated and removed, so it does not block a later checkpoint. Erase, restore, lora changes, context shifts that truncate the prefix and child-slot state copies invalidate the checkpoint. Speculative decoding, multimodal prompts and models without partial sequence removal (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) are rejected for now.
+Rewind verifies the prefix fingerprint and refuses to run if the slot state no longer matches; an epoch or prefix mismatch invalidates the full stack. Erase, restore, lora changes, context shifts that truncate a checkpoint prefix and child-slot state copies also invalidate the full stack. Speculative decoding, multimodal prompts and models without partial sequence removal (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) are rejected for checkpoint and rewind operations.
 
 Unlike the `common_prompt_checkpoint` list used for context shifting and SWA/recurrent models, a slot checkpoint is lightweight state owned by `server_slot` and is not tied to prompt processing.
 

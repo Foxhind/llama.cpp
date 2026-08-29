@@ -225,6 +225,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled) |
+| `--slot-checkpoint-max-depth N` | maximum number of active slot checkpoints per slot (default: 8)<br/>(env: LLAMA_ARG_SLOT_CHECKPOINT_MAX_DEPTH) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
 | `--models-preset PATH` | path to INI file containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
@@ -1200,9 +1201,9 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 ### POST `/slots/{id_slot}?action=checkpoint`: Create an in-memory checkpoint of the specified slot.
 
-Marks the current end of the slot prompt as a checkpoint. The slot can then be used for one or more append-only inference requests, and later be rolled back to the checkpoint state with `action=rewind`. Creating a checkpoint is a cheap in-memory operation - it does not copy or serialize the KV cache.
+Marks the current end of the slot prompt as a checkpoint. The slot can then be used for one or more append-only inference requests, and later be rolled back to the checkpoint state with `action=rewind`. Creating a checkpoint is a cheap in-memory operation - it does not copy or serialize the KV cache. Checkpoints are stored in creation order, up to the limit configured by `--slot-checkpoint-max-depth`.
 
-The checkpoint is invalidated if the slot state before the checkpoint position is modified in a non-append-only way (e.g. erase, restore, context shift, lora change). Only one checkpoint per slot is supported, and the slot must be idle. This action is currently supported for text-only prompts on models that support partial sequence removal, without speculative decoding.
+All active checkpoints are invalidated if the slot state before a checkpoint position is modified in a non-append-only way (e.g. erase, restore, context shift, lora change). The slot must be idle. This action is currently supported for text-only prompts on models that support partial sequence removal, without speculative decoding.
 
 **Response format**
 
@@ -1210,7 +1211,8 @@ The checkpoint is invalidated if the slot state before the checkpoint position i
 {
     "id_slot": 0,
     "checkpoint_id": 17,
-    "n_tokens": 34721
+    "n_tokens": 34721,
+    "depth": 2
 }
 ```
 
@@ -1220,9 +1222,9 @@ The checkpoint is invalidated if the slot state before the checkpoint position i
 
 `checkpoint_id`: The id of the checkpoint to roll back to, as returned by `action=checkpoint`.
 
-Removes all tokens and KV cache entries after the checkpoint position, restoring the slot to the state it had when the checkpoint was created. The prefix up to the checkpoint position stays in the KV cache, so the next request reuses it without a full prefill. The checkpoint is consumed by a successful rewind.
+Removes all tokens and KV cache entries after the checkpoint position, restoring the slot to the state it had when the checkpoint was created. The prefix up to the checkpoint position stays in the KV cache, so the next request reuses it without a full prefill. Any active checkpoint can be selected. A successful rewind consumes the selected checkpoint and discards all newer checkpoints while preserving older checkpoints.
 
-If the slot state no longer matches the checkpoint prefix, or the checkpoint does not exist, the request fails with `409 Conflict`. A rewind that fails because of a stale checkpoint also removes that checkpoint, so a new checkpoint can be created afterwards.
+If the slot state no longer matches the checkpoint prefix, or the checkpoint does not exist, the request fails with `409 Conflict`. A rewind that fails because of a stale checkpoint removes all active checkpoints, so new checkpoints can be created afterwards.
 
 **Response format**
 
@@ -1232,7 +1234,27 @@ If the slot state no longer matches the checkpoint prefix, or the checkpoint doe
     "checkpoint_id": 17,
     "n_tokens_before": 49218,
     "n_tokens_after": 34721,
-    "n_tokens_removed": 14497
+    "n_tokens_removed": 14497,
+    "checkpoints_discarded": 2,
+    "depth": 1
+}
+```
+
+### POST `/slots/{id_slot}?action=checkpoint-release`: Release the newest checkpoint without rewinding.
+
+*Options:*
+
+`checkpoint_id`: The id of the checkpoint to release.
+
+Removes only the newest checkpoint metadata. Prompt tokens, KV state and sampler state are unchanged. Releasing a checkpoint below the top of the stack fails with `409 Conflict`.
+
+**Response format**
+
+```json
+{
+    "id_slot": 0,
+    "checkpoint_id": 17,
+    "depth": 1
 }
 ```
 

@@ -1661,6 +1661,7 @@ json server_task_result_slot_checkpoint::to_json() {
         { "id_slot",       id_slot },
         { "checkpoint_id", checkpoint_id },
         { "n_tokens",      n_tokens },
+        { "depth",         depth },
     };
 }
 
@@ -1669,11 +1670,24 @@ json server_task_result_slot_checkpoint::to_json() {
 //
 json server_task_result_slot_rewind::to_json() {
     return json {
-        { "id_slot",          id_slot },
-        { "checkpoint_id",    checkpoint_id },
-        { "n_tokens_before",  n_tokens_before },
-        { "n_tokens_after",   n_tokens_after },
-        { "n_tokens_removed", n_tokens_removed },
+        { "id_slot",               id_slot },
+        { "checkpoint_id",         checkpoint_id },
+        { "n_tokens_before",       n_tokens_before },
+        { "n_tokens_after",        n_tokens_after },
+        { "n_tokens_removed",      n_tokens_removed },
+        { "checkpoints_discarded", checkpoints_discarded },
+        { "depth",                 depth },
+    };
+}
+
+//
+// server_task_result_slot_checkpoint_release
+//
+json server_task_result_slot_checkpoint_release::to_json() {
+    return json {
+        { "id_slot",       id_slot },
+        { "checkpoint_id", checkpoint_id },
+        { "depth",         depth },
     };
 }
 
